@@ -848,6 +848,9 @@ func validateSpec(gw *batchv1alpha1.LLMBatchGateway) error {
 			return fmt.Errorf("processor.modelGateways[%s].requestQueueName and resultQueueName must both be set or both be empty", model)
 		}
 	}
+	if err := validateS3MultipartTransforms(gw); err != nil {
+		return err
+	}
 	switch {
 	case gw.Spec.Processor.AsyncConfig.Redis != nil:
 		return validateAsyncRedisConfig(gw)
