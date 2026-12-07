@@ -170,6 +170,51 @@ With
 Cloud project that will own the bucket, keep `verifyBucketOnStart: true`, and
 grant `storage.buckets.create`.
 
+#### Signed GCS audio media
+
+> **Not yet supported by the bundled components.** The operator accepts and passes on
+> `provider` and `gcsSignedURLHosts`, but the pinned batch-gateway chart and processor
+> do not read them yet, and the pinned llm-d-async image has no `gcs_file_multipart`
+> transform. Until a release of this operator pins batch-gateway and llm-d-async
+> versions that support signed URLs, this setup does not work.
+
+For `/v1/audio/transcriptions` and `/v1/audio/translations`, add the endpoints to `spec.extraEndpoints`
+and put a signed GCS V4 HTTPS URL in the batch input line's `body.file`. The processor checks the URL's
+required V4 fields, signature format, expiry, and host against `gcsSignedURLHosts`, then moves it to
+`gcs_uri` before dispatch. llm-d-async's `gcs_file_multipart` transform downloads the object and sends
+the audio bytes to the model server.
+
+```yaml
+spec:
+  extraEndpoints:
+  - /v1/audio/transcriptions
+  - /v1/audio/translations
+  processor:
+    modelGateways:
+      whisper:
+        inferencePoolName: whisper-pool
+        provider: whisper-file
+    asyncConfig:
+      gcsSignedURLHosts:
+      - storage.googleapis.com
+      transformConfig:
+        requestTransforms:
+        - name: gcs-media
+          type: gcs_file_multipart
+          parameters:
+            providers: '["whisper-file"]'
+            allowedHosts: '["storage.googleapis.com"]'
+            maxFileBytes: '104857600'
+```
+
+Set `provider` to an entry in the transform's nonempty `providers` list. Reserve each `gcs_file_multipart` provider for that transform.
+When multiple `gcs_uri_multipart` transforms list the same provider, the first handles the request. Write `allowedHosts` as a JSON array in a YAML string,
+as shown above. It must match `gcsSignedURLHosts`, which defaults to `storage.googleapis.com` when omitted or empty.
+Set `maxFileBytes` to a positive byte limit for audio objects. Invalid transform parameters produce a `ValidationFailed` condition.
+The signed URL must remain valid beyond the batch deadline (`created_at + completion_window`).
+Use `body.file`; do not send `body.gcs_uri` or a non-empty `body.file_base64`.
+`response_format` must be `json` or `verbose_json` or absent.
+
 To cap each shared PostgreSQL pool used by the API server, processor, and GC,
 set `spec.dbClient.postgresql.pool.maxConnections`. A positive value overrides
 `pool_max_conns` in the PostgreSQL URL; each pool uses at least two connections.
@@ -317,6 +362,44 @@ spec:
     interval: 30m
 EOF
 ```
+
+#### Media endpoints (audio transcription/translation, image edits)
+
+`/v1/audio/transcriptions`, `/v1/audio/translations` (vLLM) and `/v1/images/edits` (vllm-omni) accept only `multipart/form-data`. To batch them, list them in `extraEndpoints` and add the llm-d-async `s3_multipart` request transform, which rewrites each JSON batch line into the multipart body. This requires upstream llm-d-async v1.1 or later.
+
+```yaml
+spec:
+  extraEndpoints:
+  - /v1/audio/transcriptions
+  - /v1/audio/translations
+  - /v1/images/edits
+  processor:
+    asyncConfig:
+      transformConfig:
+        requestTransforms:
+        - name: media
+          type: s3_multipart
+```
+
+With `fileStorage.s3`, the operator fills the transform parameters you leave unset from the file store: `endpoint`, `region`, `usePathStyle`, and `allowedBuckets` (the files bucket only). Explicit parameters take precedence, except that an empty region also uses the file-store default. Values other than strings are written as JSON in a string, for example:
+
+```yaml
+        - name: media
+          type: s3_multipart
+          parameters:
+            allowedBuckets: '["batch-files","shared-media"]'
+            maxFileBytes: "26214400"
+```
+
+The effective `region` must be non-empty. A non-empty transform region takes precedence; a missing or explicitly empty region uses `fileStorage.s3.region`. If neither provides a non-empty region, the operator rejects the resource instead of relying on the async pod's AWS environment or shared AWS configuration. Other explicit overrides are kept as written and pass validation: an empty `endpoint` makes the transform use AWS S3 instead of the file-store endpoint, and `usePathStyle: false` disables path-style addressing even when the file store uses it.
+
+The operator rejects the resource, with a `ValidationFailed` condition, when an `s3_multipart` transform has no `fileStorage.s3` or has invalid parameters (an unknown name, a value of the wrong type, an empty effective `region`, an empty `allowedBuckets`, or a non-http(s) `endpoint`). This catches configuration errors before deployment instead of leaving the async processor unable to serve requests.
+
+When `fileStorage.s3.accessKeyId` is set, the operator also gives the async processor `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `s3-secret-access-key` key of `secretRef`. That is the gateway's own key, with read and write access to the whole files bucket, although the transform only reads objects. Without `accessKeyId`, the transform uses the AWS SDK default credential chain. With workload identity (IRSA, GKE Workload Identity), give the async processor's ServiceAccount the same binding as the gateway's: it is a separate ServiceAccount and does not inherit the gateway's annotations.
+
+Batch lines reference media as `s3://bucket/key` or base64 `data:` URLs. With a batch-gateway processor that includes llm-d/llm-d-batch-gateway#789, an `s3://` reference into the files bucket outside the batch tenant's folder fails the batch at ingestion, and so does a key with a `.` or `..` segment in any bucket. Other buckets are checked only against `allowedBuckets`, and every tenant can read them: never add a bucket there that holds data a tenant must not see.
+
+Before rolling the operator back to a release without this support, remove the `s3_multipart` transform: an older operator renders neither the defaults nor the credentials, and the async processor then fails to start.
 
 ### Step 4: Check Batch Gateway status
 
